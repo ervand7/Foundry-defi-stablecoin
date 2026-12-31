@@ -1,46 +1,48 @@
--include .env
+.DEFAULT_GOAL := help
+.PHONY: help install build test test-fork coverage gas fmt lint slither anvil deploy-anvil deploy-sepolia
 
-.PHONY: all test clean deploy fund help install snapshot format anvil 
+ANVIL_RPC := http://127.0.0.1:8545
+# First account of anvil's default mnemonic. It is unlocked on the node, so no key is needed here.
+ANVIL_SENDER := 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+# Name of an encrypted keystore created with `cast wallet import`.
+ACCOUNT ?= deployer
 
-DEFAULT_ANVIL_KEY := 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+help: ## List the available targets
+	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-16s %s\n", $$1, $$2}'
 
-help:
-	@echo "Usage:"
-	@echo "  make deploy [ARGS=...]\n    example: make deploy ARGS=\"--network sepolia\""
-	@echo ""
-	@echo "  make fund [ARGS=...]\n    example: make deploy ARGS=\"--network sepolia\""
+install: ## Fetch the pinned dependencies
+	git submodule update --init
 
-all: clean remove install update build
+build: ## Compile and print contract sizes
+	forge build --sizes
 
-# Clean the repo
-clean  :; forge clean
+test: ## Unit, fuzz and invariant tests (fork tests run only if MAINNET_RPC_URL is set)
+	forge test
 
-# Remove modules
-remove :; rm -rf .gitmodules && rm -rf .git/modules/* && rm -rf lib && touch .gitmodules && git add . && git commit -m "modules"
+test-fork: ## Fork tests against mainnet, needs MAINNET_RPC_URL pointing at an archive node
+	forge test --match-path 'test/fork/*' -vv
 
-install :; forge install cyfrin/foundry-devops@0.1.0 --no-commit && forge install smartcontractkit/chainlink-brownie-contracts@0.6.1 --no-commit && forge install foundry-rs/forge-std@v1.5.3 --no-commit && forge install openzeppelin/openzeppelin-contracts@v4.8.3 --no-commit
+coverage: ## Coverage of src/
+	forge coverage --no-match-coverage '(test|script)/'
 
-# Update Dependencies
-update:; forge update
+gas: ## Gas report from the unit tests
+	forge test --match-path 'test/unit/*' --gas-report
 
-build:; forge build
+fmt: ## Format
+	forge fmt
 
-test :; forge test 
+lint: ## Formatting check and forge lint
+	forge fmt --check
+	forge lint
 
-coverage :; forge coverage --report debug > coverage-report.txt
+slither: ## Static analysis, config in slither.config.json
+	slither .
 
-snapshot :; forge snapshot
+anvil: ## Start a local node
+	anvil
 
-format :; forge fmt
+deploy-anvil: ## Deploy to the local node, with mock tokens and feeds
+	forge script script/DeployDSC.s.sol --rpc-url $(ANVIL_RPC) --unlocked --sender $(ANVIL_SENDER) --broadcast
 
-anvil :; anvil -m 'test test test test test test test test test test test junk' --steps-tracing --block-time 1
-
-NETWORK_ARGS := --rpc-url http://localhost:8545 --private-key $(DEFAULT_ANVIL_KEY) --broadcast
-
-ifeq ($(findstring --network sepolia,$(ARGS)),--network sepolia)
-	NETWORK_ARGS := --rpc-url $(SEPOLIA_RPC_URL) --private-key $(PRIVATE_KEY) --broadcast --verify --etherscan-api-key $(ETHERSCAN_API_KEY) -vvvv
-endif
-
-deploy:
-	@forge script script/DeployDSC.s.sol:DeployDSC $(NETWORK_ARGS)
-
+deploy-sepolia: ## Deploy to Sepolia and verify, signing with the $(ACCOUNT) keystore
+	forge script script/DeployDSC.s.sol --rpc-url sepolia --account $(ACCOUNT) --broadcast --verify

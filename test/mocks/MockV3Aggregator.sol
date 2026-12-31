@@ -1,64 +1,49 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.0;
+pragma solidity 0.8.30;
 
-contract MockV3Aggregator {
-    uint256 public constant version = 0;
+import {AggregatorV3Interface} from "../../src/interfaces/AggregatorV3Interface.sol";
 
-    uint8 public decimals;
-    int256 public latestAnswer;
-    uint256 public latestTimestamp;
-    uint256 public latestRound;
+/// @dev Settable Chainlink feed. `setRoundData` allows rounds a live aggregator would never
+/// produce on purpose (stale, unanswered, from the future), which is what the tests need.
+contract MockV3Aggregator is AggregatorV3Interface {
+    uint8 public immutable decimals;
 
-    mapping(uint256 => int256) public getAnswer;
-    mapping(uint256 => uint256) public getTimestamp;
-    mapping(uint256 => uint256) private getStartedAt;
+    uint80 private _roundId;
+    int256 private _answer;
+    uint256 private _startedAt;
+    uint256 private _updatedAt;
 
-    constructor(uint8 _decimals, int256 _initialAnswer) {
-        decimals = _decimals;
-        updateAnswer(_initialAnswer);
+    constructor(uint8 decimals_, int256 initialAnswer) {
+        decimals = decimals_;
+        updateAnswer(initialAnswer);
     }
 
-    function updateAnswer(int256 _answer) public {
-        latestAnswer = _answer;
-        latestTimestamp = block.timestamp;
-        latestRound++;
-        getAnswer[latestRound] = _answer;
-        getTimestamp[latestRound] = block.timestamp;
-        getStartedAt[latestRound] = block.timestamp;
+    /// @dev Starts a new round answered at the current block.
+    function updateAnswer(int256 answer) public {
+        setRoundData(answer, block.timestamp, block.timestamp);
     }
 
-    function updateRoundData(uint80 _roundId, int256 _answer, uint256 _timestamp, uint256 _startedAt) public {
-        latestRound = _roundId;
-        latestAnswer = _answer;
-        latestTimestamp = _timestamp;
-        getAnswer[latestRound] = _answer;
-        getTimestamp[latestRound] = _timestamp;
-        getStartedAt[latestRound] = _startedAt;
+    function setRoundData(int256 answer, uint256 startedAt, uint256 updatedAt) public {
+        ++_roundId;
+        _answer = answer;
+        _startedAt = startedAt;
+        _updatedAt = updatedAt;
     }
 
-    function getRoundData(uint80 _roundId)
-        external
-        view
-        returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)
-    {
-        return (_roundId, getAnswer[_roundId], getStartedAt[_roundId], getTimestamp[_roundId], _roundId);
+    function latestRoundData() public view returns (uint80, int256, uint256, uint256, uint80) {
+        return (_roundId, _answer, _startedAt, _updatedAt, _roundId);
     }
 
-    function latestRoundData()
-        external
-        view
-        returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)
-    {
-        return (
-            uint80(latestRound),
-            getAnswer[latestRound],
-            getStartedAt[latestRound],
-            getTimestamp[latestRound],
-            uint80(latestRound)
-        );
+    /// @dev History is not kept, every round id resolves to the latest round.
+    function getRoundData(uint80) external view returns (uint80, int256, uint256, uint256, uint80) {
+        return latestRoundData();
     }
 
     function description() external pure returns (string memory) {
-        return "v0.6/tests/MockV3Aggregator.sol";
+        return "MockV3Aggregator";
+    }
+
+    function version() external pure returns (uint256) {
+        return 4;
     }
 }

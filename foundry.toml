@@ -1,15 +1,49 @@
 [profile.default]
 src = "src"
+test = "test"
+script = "script"
 out = "out"
 libs = ["lib"]
+solc = "0.8.30"
+# Transient storage (EIP-1153) is used for the reentrancy lock.
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 10_000
 remappings = [
-    '@chainlink/contracts/=lib/chainlink-brownie-contracts/contracts/',
-    '@openzeppelin/contracts=lib/openzeppelin-contracts/contracts',
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "forge-std/=lib/forge-std/src/",
 ]
 
+[fuzz]
+runs = 512
+
 [invariant]
-runs = 128
+runs = 64
 depth = 128
+# The handler only makes calls that are expected to succeed, so any revert is a finding.
 fail_on_revert = true
 
-# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
+[profile.ci.fuzz]
+runs = 5_000
+
+[profile.ci.invariant]
+runs = 256
+depth = 256
+fail_on_revert = true
+
+[fmt]
+line_length = 120
+number_underscore = "thousands"
+sort_imports = true
+
+[rpc_endpoints]
+mainnet = "${MAINNET_RPC_URL}"
+sepolia = "${SEPOLIA_RPC_URL}"
+
+[etherscan]
+sepolia = { key = "${ETHERSCAN_API_KEY}" }
+
+[lint]
+# These fire on intended behaviour: collateral is valued by looping over its feeds, a bad feed
+# has to fail the whole valuation, and staleness windows are far wider than timestamp drift.
+exclude_lints = ["calls-loop", "require-revert-in-loop", "block-timestamp", "unused-return"]

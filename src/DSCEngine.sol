@@ -1,378 +1,365 @@
 // SPDX-License-Identifier: MIT
-
-pragma solidity ^0.8.18;
-
-/*
- * @title DSCEngine
- * @author Ervand Agadzhanyan
- *
- * The system is designed to be as minimal as possible, and have the tokens maintain
- * a 1 token == $1 peg at all times. This is a stablecoin with the properties:
- * - Exogenously Collateralized
- * - Dollar Pegged
- * - Algorithmically Stable
- *
- * It is similar to DAI if DAI had no governance, no fees, and was backed by only
- * WETH and WBTC.
- *
- * Our DSC system should always be "overcollateralized". At no point, should the value of
- * all collateral < the $ backed value of all the DSC.
- *
- * @notice This contract is the core of the Decentralized Stablecoin system.
- * It handles all the logic for minting and redeeming DSC, as well as depositing
- * and withdrawing collateral.
- * @notice This contract is based on the MakerDAO DSS system
- */
+pragma solidity 0.8.30;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
 import {DecentralizedStableCoin} from "./DecentralizedStableCoin.sol";
-import {ReentrancyGuard} from "@openzeppelin/contracts/security/ReentrancyGuard.sol";
-import {AggregatorV3Interface} from "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+import {AggregatorV3Interface} from "./interfaces/AggregatorV3Interface.sol";
+import {IDSCEngine} from "./interfaces/IDSCEngine.sol";
+import {IDecentralizedStableCoin} from "./interfaces/IDecentralizedStableCoin.sol";
 import {OracleLib} from "./libraries/OracleLib.sol";
 
-contract DSCEngine is ReentrancyGuard {
-    error DSCEngine__TokenAddressesAndPriceFeedAddressesAmountsDontMatch();
-    error DSCEngine__NeedsMoreThanZero();
-    error DSCEngine__NotAllowedToken();
-    error DSCEngine__TransferFailed();
-    error DSCEngine__BreaksHealthFactor(uint256 healthFactorValue);
-    error DSCEngine__MintFailed();
-    error DSCEngine__HealthFactorOk();
-    error DSCEngine__HealthFactorNotImproved();
-
+/// @title DSCEngine
+/// @author Ervand Agadzhanyan
+/// @notice Mints DSC, a USD-pegged stablecoin, against over-collateralised deposits of a fixed set of
+/// tokens (WETH and WBTC in the reference deployment), and lets anyone liquidate unhealthy positions.
+/// @dev Deliberately minimal: no governance, no fees or interest, no upgradeability, no admin keys.
+/// Everything is fixed at construction.
+///
+/// Every state-changing function follows the same three steps:
+///   1. update the books,
+///   2. check the health of whoever took on risk,
+///   3. move tokens.
+/// Tokens are only touched in step 3, so a transfer hook always finds the engine's books final.
+contract DSCEngine is IDSCEngine, ReentrancyGuardTransient {
+    using SafeERC20 for IERC20;
+    using Math for uint256;
     using OracleLib for AggregatorV3Interface;
 
-    DecentralizedStableCoin private immutable i_dsc;
+    uint256 private constant WAD = 1e18;
+    uint8 private constant MAX_DECIMALS = 18;
 
-    uint256 private constant LIQUIDATION_THRESHOLD = 50;
-    uint256 private constant LIQUIDATION_BONUS = 10;
-    uint256 private constant LIQUIDATION_PRECISION = 100;
-    uint256 private constant MIN_HEALTH_FACTOR = 1e18;
-    uint256 private constant PRECISION = 1e18;
-    uint256 private constant ADDITIONAL_FEED_PRECISION = 1e10;
-    uint256 private constant FEED_PRECISION = 1e8;
+    /// @inheritdoc IDSCEngine
+    uint256 public constant LIQUIDATION_THRESHOLD = 0.5e18;
+    /// @inheritdoc IDSCEngine
+    uint256 public constant LIQUIDATION_BONUS = 0.1e18;
+    /// @inheritdoc IDSCEngine
+    uint256 public constant MIN_HEALTH_FACTOR = 1e18;
+    /// @inheritdoc IDSCEngine
+    uint256 public constant SEQUENCER_GRACE_PERIOD = 1 hours;
 
-    /// @dev Mapping of token address to price feed address
-    mapping(address collateralToken => address priceFeed) private s_priceFeeds;
-    /// @dev Amount of collateral deposited by user
-    mapping(address user => mapping(address collateralToken => uint256 amount)) private s_collateralDeposited;
-    /// @dev Amount of DSC minted by user
-    mapping(address user => uint256 amount) private s_DSCMinted;
-    address[] private s_collateralTokens;
+    /// @inheritdoc IDSCEngine
+    IDecentralizedStableCoin public immutable DSC;
+    /// @inheritdoc IDSCEngine
+    AggregatorV3Interface public immutable SEQUENCER_UPTIME_FEED;
 
-    event CollateralDeposited(address indexed user, address indexed token, uint256 indexed amount);
-    event CollateralRedeemed(address indexed redeemFrom, address indexed redeemTo, address token, uint256 amount);
+    address[] private _collateralTokens;
+    mapping(address token => CollateralConfig) private _collateralConfigs;
+    mapping(address account => mapping(address token => uint256)) private _collateralBalances;
+    mapping(address account => uint256) private _debts;
 
-    modifier moreThanZero(uint256 amount) {
-        if (amount == 0) {
-            revert DSCEngine__NeedsMoreThanZero();
-        }
-        _;
-    }
-
-    modifier isAllowedToken(address token) {
-        if (s_priceFeeds[token] == address(0)) {
-            revert DSCEngine__NotAllowedToken();
-        }
-        _;
-    }
-
-    constructor(address[] memory tokenAddresses, address[] memory priceFeedAddresses, address dscAddress) {
-        if (tokenAddresses.length != priceFeedAddresses.length) {
-            revert DSCEngine__TokenAddressesAndPriceFeedAddressesAmountsDontMatch();
+    /// @param collaterals Tokens accepted as collateral. The list cannot be changed afterwards.
+    /// @param sequencerUptimeFeed Chainlink sequencer uptime feed on L2s, zero address elsewhere.
+    constructor(CollateralParams[] memory collaterals, address sequencerUptimeFeed) {
+        if (collaterals.length == 0) revert NoCollaterals();
+        for (uint256 i; i < collaterals.length; ++i) {
+            _listCollateral(collaterals[i]);
         }
 
-        // For Example ETH / USD, BTC / USD, MKR / USD, etc
-        for (uint256 i = 0; i < tokenAddresses.length; i++) {
-            s_priceFeeds[tokenAddresses[i]] = priceFeedAddresses[i];
-            s_collateralTokens.push(tokenAddresses[i]);
-        }
-
-        i_dsc = DecentralizedStableCoin(dscAddress);
+        // Nothing can be corrected later, so an address that does not answer like a feed has to
+        // fail the deployment.
+        if (sequencerUptimeFeed != address(0)) AggregatorV3Interface(sequencerUptimeFeed).latestRoundData();
+        SEQUENCER_UPTIME_FEED = AggregatorV3Interface(sequencerUptimeFeed);
+        // The engine is the token's deployer and thereby its only minter, so there is no ownership
+        // hand-over to get wrong.
+        DSC = new DecentralizedStableCoin();
     }
 
-    /*
-     * @param tokenCollateralAddress: The ERC20 token address of the collateral you're depositing
-     * @param amountCollateral: The amount of collateral you're depositing
-     * @param amountDscToMint: The amount of DSC you want to mint
-     * @notice This function will deposit your collateral and mint DSC in one transaction
-     */
-    function depositCollateralAndMintDsc(
-        address tokenCollateralAddress,
-        uint256 amountCollateral,
-        uint256 amountDscToMint
-    ) external {
-        depositCollateral(tokenCollateralAddress, amountCollateral);
-        mintDsc(amountDscToMint);
+    /* POSITION MANAGEMENT */
+
+    /// @inheritdoc IDSCEngine
+    function depositCollateral(address token, uint256 amount) external nonReentrant {
+        _increaseCollateral(msg.sender, token, amount);
+
+        IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
     }
 
-    function getUsdValue(
-        address token,
-        uint256 amount // in WEI
-    ) external view returns (uint256) {
-        return _getUsdValue(token, amount);
-    }
-
-    /*
-     * @param tokenCollateralAddress: The ERC20 token address of the collateral you're depositing
-     * @param amountCollateral: The amount of collateral you're depositing
-     * @param amountDscToBurn: The amount of DSC you want to burn
-     * @notice This function will withdraw your collateral and burn DSC in one transaction
-     */
-    function redeemCollateralForDsc(address tokenCollateralAddress, uint256 amountCollateral, uint256 amountDscToBurn)
+    /// @inheritdoc IDSCEngine
+    function depositCollateralAndMintDsc(address token, uint256 collateralAmount, uint256 dscAmount)
         external
-        moreThanZero(amountCollateral)
-        isAllowedToken(tokenCollateralAddress)
-    {
-        _burnDsc(amountDscToBurn, msg.sender, msg.sender);
-        _redeemCollateral(tokenCollateralAddress, amountCollateral, msg.sender, msg.sender);
-        _revertIfHealthFactorIsBroken(msg.sender);
-    }
-
-    /*
-    In order to redeem collateral:
-    1. Health factor must be over 1 AFTER collateral pulled
-     * @param tokenCollateralAddress: The ERC20 token address of the collateral you're redeeming
-     * @param amountCollateral: The amount of collateral you're redeeming
-     * @notice This function will redeem your collateral.
-     * @notice If you have DSC minted, you will not be able to redeem until you burn your DSC
-     */
-    function redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral)
-        external
-        moreThanZero(amountCollateral)
-        nonReentrant
-        isAllowedToken(tokenCollateralAddress)
-    {
-        _redeemCollateral(tokenCollateralAddress, amountCollateral, msg.sender, msg.sender);
-        _revertIfHealthFactorIsBroken(msg.sender);
-    }
-
-    /*
-     * @notice careful! You'll burn your DSC here! Make sure you want to do this...
-     * @dev you might want to use this if you're nervous you might get liquidated and want to just burn
-     * you DSC but keep your collateral in.
-     */
-    function burnDsc(uint256 amount) external moreThanZero(amount) {
-        _burnDsc(amount, msg.sender, msg.sender);
-        _revertIfHealthFactorIsBroken(msg.sender); // I don't think this would ever hit...
-    }
-
-    function getAccountInformation(address user)
-        external
-        view
-        returns (uint256 totalDscMinted, uint256 collateralValueInUsd)
-    {
-        (totalDscMinted, collateralValueInUsd) = _getAccountInformation(user);
-    }
-
-    /*
-    * @param collateral: The address of the ERC20 token that is being used as collateral by the user.
-    * This is the type of asset that will be taken from the user if they are being liquidated.
-    *
-    * @param user: The address of the user who is being liquidated. This user has a health factor below
-    * the minimum required, meaning they don’t have enough collateral to cover their debt.
-    *
-    * @param debtToCover: The amount of DSC (Decentralized Stable Coin) debt that the liquidator is willing
-    * to pay off on behalf of the user. In exchange for covering this debt, the liquidator will receive 
-    * some of the user’s collateral, along with a bonus.
-     */
-    function liquidate(address collateral, address user, uint256 debtToCover)
-        external
-        moreThanZero(debtToCover)
         nonReentrant
     {
-        uint256 startingUserHealthFactor = _healthFactor(user);
+        _increaseCollateral(msg.sender, token, collateralAmount);
+        _increaseDebt(msg.sender, dscAmount);
+        _requireHealthy(msg.sender);
 
-        if (startingUserHealthFactor >= MIN_HEALTH_FACTOR) {
-            revert DSCEngine__HealthFactorOk();
-        }
-
-        uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateral, debtToCover);
-        uint256 bonusCollateral = (tokenAmountFromDebtCovered * LIQUIDATION_BONUS) / LIQUIDATION_PRECISION;
-
-        _redeemCollateral(collateral, tokenAmountFromDebtCovered + bonusCollateral, user, msg.sender);
-        _burnDsc(debtToCover, user, msg.sender);
-        uint256 endingUserHealthFactor = _healthFactor(user);
-        if (endingUserHealthFactor <= startingUserHealthFactor) {
-            revert DSCEngine__HealthFactorNotImproved();
-        }
-
-        _revertIfHealthFactorIsBroken(msg.sender);
+        IERC20(token).safeTransferFrom(msg.sender, address(this), collateralAmount);
+        DSC.mint(msg.sender, dscAmount);
     }
 
-    function calculateHealthFactor(uint256 totalDscMinted, uint256 collateralValueInUsd)
+    /// @inheritdoc IDSCEngine
+    function mintDsc(uint256 amount) external nonReentrant {
+        _increaseDebt(msg.sender, amount);
+        _requireHealthy(msg.sender);
+
+        DSC.mint(msg.sender, amount);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function burnDsc(uint256 amount) external nonReentrant returns (uint256 burned) {
+        burned = _decreaseDebt(msg.sender, amount);
+
+        DSC.burn(msg.sender, burned);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function redeemCollateral(address token, uint256 amount) external nonReentrant {
+        _decreaseCollateral(msg.sender, token, amount);
+        _requireHealthy(msg.sender);
+
+        IERC20(token).safeTransfer(msg.sender, amount);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function redeemCollateralForDsc(address token, uint256 collateralAmount, uint256 dscAmount)
         external
-        pure
-        returns (uint256)
-    {
-        return _calculateHealthFactor(totalDscMinted, collateralValueInUsd);
-    }
-
-    /*
-     * @param tokenCollateralAddress: The ERC20 token address of the collateral you're depositing
-     * @param amountCollateral: The amount of collateral you're depositing
-     */
-    function depositCollateral(address tokenCollateralAddress, uint256 amountCollateral)
-        public
-        moreThanZero(amountCollateral)
-        isAllowedToken(tokenCollateralAddress)
         nonReentrant
+        returns (uint256 burned)
     {
-        s_collateralDeposited[msg.sender][tokenCollateralAddress] += amountCollateral;
-        emit CollateralDeposited(msg.sender, tokenCollateralAddress, amountCollateral);
-        bool success = IERC20(tokenCollateralAddress).transferFrom(msg.sender, address(this), amountCollateral);
-        if (!success) {
-            revert DSCEngine__TransferFailed();
-        }
+        burned = _decreaseDebt(msg.sender, dscAmount);
+        _decreaseCollateral(msg.sender, token, collateralAmount);
+        _requireHealthy(msg.sender);
+
+        DSC.burn(msg.sender, burned);
+        IERC20(token).safeTransfer(msg.sender, collateralAmount);
     }
 
-    /*
-     * @param amountDscToMint: The amount of DSC you want to mint
-     * You can only mint DSC if you hav enough collateral
-     */
-    function mintDsc(uint256 amountDscToMint) public moreThanZero(amountDscToMint) nonReentrant {
-        s_DSCMinted[msg.sender] += amountDscToMint;
-        _revertIfHealthFactorIsBroken(msg.sender);
-        bool minted = i_dsc.mint(msg.sender, amountDscToMint);
-        if (!minted) {
-            revert DSCEngine__MintFailed();
-        }
-    }
+    /* LIQUIDATION */
 
-    /*
-    * @notice Calculates the total value of a user's collateral in USD.
-    * This function sums up the value of all collateral tokens deposited by the user.
-    */
-    function getAccountCollateralValue(address user) public view returns (uint256 totalCollateralValueInUsd) {
-        totalCollateralValueInUsd = 0;
-
-        for (uint256 index = 0; index < s_collateralTokens.length; index++) {
-            address token = s_collateralTokens[index];
-            uint256 amount = s_collateralDeposited[user][token];
-            totalCollateralValueInUsd += _getUsdValue(token, amount);
-        }
-
-        return totalCollateralValueInUsd;
-    }
-
-    function getTokenAmountFromUsd(address token, uint256 usdAmountInWei) public view returns (uint256) {
-        AggregatorV3Interface priceFeed = AggregatorV3Interface(s_priceFeeds[token]);
-        (, int256 price,,,) = priceFeed.latestRoundData();
-        return ((usdAmountInWei * PRECISION) / (uint256(price) * ADDITIONAL_FEED_PRECISION));
-    }
-
-    function _revertIfHealthFactorIsBroken(address user) internal view {
-        uint256 userHealthFactor = _healthFactor(user);
-        if (userHealthFactor < MIN_HEALTH_FACTOR) {
-            revert DSCEngine__BreaksHealthFactor(userHealthFactor);
-        }
-    }
-
-    function _redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral, address from, address to)
-        private
+    /// @inheritdoc IDSCEngine
+    function liquidate(address account, address token, uint256 debtToCover, uint256 maxDscPerToken)
+        external
+        nonReentrant
+        returns (uint256 debtCovered, uint256 collateralSeized)
     {
-        s_collateralDeposited[from][tokenCollateralAddress] -= amountCollateral;
-        emit CollateralRedeemed(from, to, tokenCollateralAddress, amountCollateral);
-        bool success = IERC20(tokenCollateralAddress).transfer(to, amountCollateral);
-        if (!success) {
-            revert DSCEngine__TransferFailed();
+        uint256 healthBefore = _healthFactorOf(account);
+        if (healthBefore >= MIN_HEALTH_FACTOR) revert PositionHealthy(healthBefore);
+
+        uint256 debt = _debts[account];
+        uint256 balance = _collateralBalances[account][token];
+        (uint256 price, uint256 unit) = _quote(token);
+
+        // Capping at the outstanding debt lets a liquidator ask for "everything", and a repayment
+        // that lands first shrinks the fill instead of reverting it.
+        debtCovered = Math.min(debtToCover, debt);
+        if (debtCovered == 0 || maxDscPerToken == 0) revert ZeroAmount();
+
+        // The bonus can only come out of what the account holds in this token. When that is not
+        // enough the liquidator gets all of it and a smaller bonus, instead of the call reverting
+        // and the position being stuck until it turns into bad debt.
+        uint256 owed = debtCovered.mulDiv(WAD + LIQUIDATION_BONUS, WAD).mulDiv(unit, price);
+        collateralSeized = Math.min(owed, balance);
+
+        // Neither side of the fill is known in advance, so the caller is protected by a limit on
+        // the price it pays rather than by a minimum amount.
+        uint256 minimumAtLimit = debtCovered.mulDiv(unit, maxDscPerToken);
+        if (collateralSeized < minimumAtLimit) revert PriceLimitExceeded(collateralSeized, minimumAtLimit);
+
+        _debts[account] = debt - debtCovered;
+        _collateralBalances[account][token] = balance - collateralSeized;
+
+        // Paying the full bonus out of a position under 110% leaves it worse off than before.
+        // Rejecting such fills keeps a thin position from being bled piece by piece.
+        if (_healthFactorOf(account) <= healthBefore) revert HealthFactorNotImproved();
+
+        emit Liquidated(account, msg.sender, token, debtCovered, collateralSeized);
+
+        DSC.burn(msg.sender, debtCovered);
+        IERC20(token).safeTransfer(msg.sender, collateralSeized);
+    }
+
+    /* VIEWS */
+
+    /// @inheritdoc IDSCEngine
+    function collateralTokens() external view returns (address[] memory) {
+        return _collateralTokens;
+    }
+
+    /// @inheritdoc IDSCEngine
+    function collateralConfig(address token) external view returns (CollateralConfig memory) {
+        return _collateralConfigs[token];
+    }
+
+    /// @inheritdoc IDSCEngine
+    function collateralBalanceOf(address account, address token) external view returns (uint256) {
+        return _collateralBalances[account][token];
+    }
+
+    /// @inheritdoc IDSCEngine
+    function debtOf(address account) external view returns (uint256) {
+        return _debts[account];
+    }
+
+    /// @inheritdoc IDSCEngine
+    function collateralValueOf(address account) external view returns (uint256) {
+        return _collateralValueOf(account);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function healthFactorOf(address account) external view returns (uint256) {
+        return _healthFactorOf(account);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function usdValue(address token, uint256 amount) external view returns (uint256) {
+        return _usdValue(token, amount);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function tokenAmountFromUsd(address token, uint256 usdAmount) external view returns (uint256) {
+        return _tokenAmountFromUsd(token, usdAmount);
+    }
+
+    /// @inheritdoc IDSCEngine
+    function calculateHealthFactor(uint256 debt, uint256 collateralValue) external pure returns (uint256) {
+        return _healthFactor(debt, collateralValue);
+    }
+
+    /* ACCOUNTING */
+
+    function _listCollateral(CollateralParams memory params) private {
+        if (params.token == address(0) || params.priceFeed == address(0)) revert ZeroAddress();
+        if (params.maxPriceAge == 0) revert ZeroMaxPriceAge();
+        if (_collateralConfigs[params.token].priceFeed != address(0)) revert CollateralAlreadyListed(params.token);
+
+        // Read decimals from the source instead of assuming 18 and 8: WBTC has 8, and not every
+        // USD feed is 8-decimal.
+        uint8 tokenDecimals = IERC20Metadata(params.token).decimals();
+        uint8 feedDecimals = AggregatorV3Interface(params.priceFeed).decimals();
+        if (tokenDecimals > MAX_DECIMALS) revert UnsupportedDecimals(params.token, tokenDecimals);
+        if (feedDecimals > MAX_DECIMALS) revert UnsupportedDecimals(params.priceFeed, feedDecimals);
+
+        // One read through the path every later valuation takes. A token and a feed passed in the
+        // wrong order, or a feed that is already dead, stops the deployment here instead of
+        // producing an engine that can never price this collateral.
+        AggregatorV3Interface(params.priceFeed).latestPrice(params.maxPriceAge);
+
+        _collateralConfigs[params.token] = CollateralConfig({
+            priceFeed: params.priceFeed,
+            maxPriceAge: params.maxPriceAge,
+            tokenDecimals: tokenDecimals,
+            feedDecimals: feedDecimals
+        });
+        _collateralTokens.push(params.token);
+
+        emit CollateralListed(params.token, params.priceFeed, params.maxPriceAge);
+    }
+
+    function _increaseCollateral(address account, address token, uint256 amount) private {
+        if (amount == 0) revert ZeroAmount();
+        if (_collateralConfigs[token].priceFeed == address(0)) revert CollateralNotListed(token);
+
+        uint256 balance = _collateralBalances[account][token];
+        // Adding collateral needs no price, with one exception. A position is valued through the
+        // feeds of everything it holds, so an indebted account that starts holding a token which
+        // cannot be priced becomes impossible to value, and with that impossible to liquidate.
+        // One wei would do. Topping up a balance that already exists changes nothing in that respect.
+        if (balance == 0 && _debts[account] != 0) _quote(token);
+
+        _collateralBalances[account][token] = balance + amount;
+
+        emit CollateralDeposited(account, token, amount);
+    }
+
+    function _decreaseCollateral(address account, address token, uint256 amount) private {
+        if (amount == 0) revert ZeroAmount();
+
+        uint256 balance = _collateralBalances[account][token];
+        if (amount > balance) revert InsufficientCollateral(balance, amount);
+        unchecked {
+            _collateralBalances[account][token] = balance - amount;
+        }
+
+        emit CollateralRedeemed(account, token, amount);
+    }
+
+    function _increaseDebt(address account, uint256 amount) private {
+        if (amount == 0) revert ZeroAmount();
+
+        _debts[account] += amount;
+
+        emit DscMinted(account, amount);
+    }
+
+    /// @dev Caps `amount` at the outstanding debt. A liquidation can shrink the debt between the
+    /// moment a repayment is signed and the moment it lands; the repayment then covers what is left.
+    function _decreaseDebt(address account, uint256 amount) private returns (uint256 repaid) {
+        if (amount == 0) revert ZeroAmount();
+
+        uint256 debt = _debts[account];
+        if (debt == 0) revert NoDebt();
+        repaid = Math.min(amount, debt);
+        unchecked {
+            _debts[account] = debt - repaid;
+        }
+
+        emit DscBurned(account, repaid);
+    }
+
+    /* HEALTH */
+
+    function _requireHealthy(address account) private view {
+        uint256 healthFactor = _healthFactorOf(account);
+        if (healthFactor < MIN_HEALTH_FACTOR) revert HealthFactorTooLow(healthFactor);
+    }
+
+    function _healthFactorOf(address account) private view returns (uint256) {
+        uint256 debt = _debts[account];
+        // Checked before any price is read: an account without debt has nothing at risk, and must
+        // be able to get its collateral out even if every feed is down.
+        if (debt == 0) return type(uint256).max;
+
+        return _healthFactor(debt, _collateralValueOf(account));
+    }
+
+    function _collateralValueOf(address account) private view returns (uint256 value) {
+        uint256 length = _collateralTokens.length;
+        for (uint256 i; i < length; ++i) {
+            address token = _collateralTokens[i];
+            uint256 balance = _collateralBalances[account][token];
+            // Empty balances are skipped so that a position only depends on the feeds of the
+            // collateral it actually holds.
+            if (balance != 0) value += _usdValue(token, balance);
         }
     }
 
-    function _burnDsc(uint256 amountDscToBurn, address onBehalfOf, address dscFrom) private {
-        s_DSCMinted[onBehalfOf] -= amountDscToBurn;
-        bool success = i_dsc.transferFrom(dscFrom, address(this), amountDscToBurn);
+    function _healthFactor(uint256 debt, uint256 collateralValue) private pure returns (uint256) {
+        if (debt == 0) return type(uint256).max;
 
-        if (!success) {
-            revert DSCEngine__TransferFailed();
+        return collateralValue.mulDiv(LIQUIDATION_THRESHOLD, debt);
+    }
+
+    /* PRICING */
+
+    // Both conversions round down. That undervalues collateral when it backs a mint and trims the
+    // payout when it is seized, i.e. rounding never works against the system.
+
+    function _usdValue(address token, uint256 amount) private view returns (uint256) {
+        (uint256 price, uint256 unit) = _quote(token);
+        return amount.mulDiv(price, unit);
+    }
+
+    function _tokenAmountFromUsd(address token, uint256 usdAmount) private view returns (uint256) {
+        (uint256 price, uint256 unit) = _quote(token);
+        return usdAmount.mulDiv(unit, price);
+    }
+
+    /// @return price USD price of one whole token, as a WAD.
+    /// @return unit One whole token in the token's own decimals.
+    function _quote(address token) private view returns (uint256 price, uint256 unit) {
+        CollateralConfig memory config = _collateralConfigs[token];
+        if (config.priceFeed == address(0)) revert CollateralNotListed(token);
+
+        if (address(SEQUENCER_UPTIME_FEED) != address(0)) {
+            SEQUENCER_UPTIME_FEED.requireSequencerUp(SEQUENCER_GRACE_PERIOD);
         }
-        i_dsc.burn(amountDscToBurn);
-    }
 
-    /*
-    * @notice Retrieves the total DSC minted by the user and the total value of the user's collateral in USD.
-    * This information is used to assess the user's financial health in the system.
-    */
-    function _getAccountInformation(address user)
-        private
-        view
-        returns (uint256 totalDscMinted, uint256 collateralValueInUsd)
-    {
-        totalDscMinted = s_DSCMinted[user];
-        collateralValueInUsd = getAccountCollateralValue(user);
-    }
-
-    /*
-    * @notice Returns how close to liquidation a user is.
-    * If a user goes below 1, then they can get liquidated.
-    * The health factor is a measure of a user's financial health in the system.
-    * A health factor > 1 means the user is sufficiently collateralized.
-    * A health factor = 1 means the user is on the edge of being under-collateralized.
-    * A health factor < 1 means the user is under-collateralized and at risk of liquidation.
-    */
-    function _healthFactor(address user) private view returns (uint256) {
-        (uint256 totalDscMinted, uint256 collateralValueInUsd) = _getAccountInformation(user);
-
-        return _calculateHealthFactor(totalDscMinted, collateralValueInUsd);
-    }
-
-    function _calculateHealthFactor(uint256 totalDscMinted, uint256 collateralValueInUsd)
-        internal
-        pure
-        returns (uint256)
-    {
-        if (totalDscMinted == 0) return type(uint256).max;
-        uint256 collateralAdjustedForThreshold = (collateralValueInUsd * LIQUIDATION_THRESHOLD) / LIQUIDATION_PRECISION;
-        return (collateralAdjustedForThreshold * PRECISION) / totalDscMinted;
-    }
-
-    function _getUsdValue(address token, uint256 amount) private view returns (uint256) {
-        AggregatorV3Interface priceFeed = AggregatorV3Interface(s_priceFeeds[token]);
-        (, int256 price,,,) = priceFeed.staleCheckLatestRoundData();
-        return ((uint256(price) * ADDITIONAL_FEED_PRECISION) * amount) / PRECISION;
-    }
-
-    function getPrecision() external pure returns (uint256) {
-        return PRECISION;
-    }
-
-    function getAdditionalFeedPrecision() external pure returns (uint256) {
-        return ADDITIONAL_FEED_PRECISION;
-    }
-
-    function getLiquidationThreshold() external pure returns (uint256) {
-        return LIQUIDATION_THRESHOLD;
-    }
-
-    function getLiquidationBonus() external pure returns (uint256) {
-        return LIQUIDATION_BONUS;
-    }
-
-    function getLiquidationPrecision() external pure returns (uint256) {
-        return LIQUIDATION_PRECISION;
-    }
-
-    function getMinHealthFactor() external pure returns (uint256) {
-        return MIN_HEALTH_FACTOR;
-    }
-
-    function getCollateralTokens() external view returns (address[] memory) {
-        return s_collateralTokens;
-    }
-
-    function getDsc() external view returns (address) {
-        return address(i_dsc);
-    }
-
-    function getCollateralTokenPriceFeed(address token) external view returns (address) {
-        return s_priceFeeds[token];
-    }
-
-    function getHealthFactor(address user) external view returns (uint256) {
-        return _healthFactor(user);
-    }
-
-    function getCollateralBalanceOfUser(address user, address token) external view returns (uint256) {
-        return s_collateralDeposited[user][token];
+        uint256 answer = AggregatorV3Interface(config.priceFeed).latestPrice(config.maxPriceAge);
+        price = answer * 10 ** (MAX_DECIMALS - config.feedDecimals);
+        unit = 10 ** config.tokenDecimals;
     }
 }
